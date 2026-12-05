@@ -1,111 +1,116 @@
-import { NextResponse } from 'next/server'
-import { createClient } from '@supabase/supabase-js'
+      return NextResponse.json({
+        success: true,
+        archived: true,
+        alreadyArchived: true,
+        recordId,
+      })
+    }
 
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL!,
-  process.env.SUPABASE_SERVICE_ROLE_KEY!
-)
+    const testData = await loadArchiveTest(
+      admin,
+      record.training_test_id
+    )
 
-export async function POST(req: Request) {
-  try {
-    const {
-      employerId,
-      reasonCode,
-      startDate,
-      practicalInstructorName,
-      safetyAdvisorId,
-    } = await req.json()
+    const assigned = testData.modules.flatMap(
+      module => module.questions.map(q => q.id)
+    )
 
-    if (!employerId) {
+    if (
+      new Set(assigned).size !== testData.questionCount ||
+      assigned.length !== testData.questionCount
+    ) {
       return NextResponse.json(
-        { error: 'Poslodavac je obavezan.' },
-        { status: 400 }
+        { error: 'Raspored pitanja nije ispravan.' },
+        { status: 422 }
       )
     }
 
-    if (!reasonCode) {
-      return NextResponse.json(
-        { error: 'Razlog obuke je obavezan.' },
-        { status: 400 }
-      )
+
+
+
+    // Ucitavanje svih fotografija pre arhiviranja
+    const modules = await loadArchiveImages(
+      admin,
+      testData.modules
+    )
+
+
+    const buffer = await renderToBuffer(
+      createElement(ArchiveTestDocument, {
+        testName: testData.testName,
+        modules,
+      }) as any
+    )
+
+    const bytes = new Uint8Array(buffer)
+
+    if (
+      bytes.length < 100 ||
+      String.fromCharCode(...bytes.slice(0, 5)) !== '%PDF-'
+    ) {
+      throw new Error('Generisani dokument nije ispravan PDF.')
     }
 
-    if (!startDate) {
-      return NextResponse.json(
-        { error: 'Datum početka obuke je obavezan.' },
-        { status: 400 }
-      )
+    const storagePath =
+      `${record.training_session_id}/${record.id}.pdf`
+
+    const bucket = admin.storage.from(
+      'training-test-archive'
+    )
+
+    const { error: uploadError } = await bucket.upload(
+      storagePath,
+      bytes,
+      {
+        contentType: 'application/pdf',
+        upsert: false,
+      }
+    )
+
+    if (uploadError) {
+      throw uploadError
     }
 
-    if (!practicalInstructorName || !practicalInstructorName.trim()) {
-      return NextResponse.json(
-        { error: 'Instruktor praktične obuke je obavezan.' },
-        { status: 400 }
-      )
-    }
-
-    if (!safetyAdvisorId) {
-      return NextResponse.json(
-        { error: 'Savetnik za BZR je obavezan.' },
-        { status: 400 }
-      )
-    }
-
-    const { data: draftStatus, error: statusError } = await supabase
-      .from('training_session_statuses')
-      .select('id')
-      .eq('code', 'DRAFT')
-      .single()
-
-    if (statusError || !draftStatus) {
-      return NextResponse.json(
-        {
-          error:
-            statusError?.message ||
-            'Status DRAFT nije pronađen u training_session_statuses.',
-        },
-        { status: 500 }
-      )
-    }
-
-    const { data: trainingSession, error: trainingSessionError } =
-      await supabase
-        .from('training_sessions')
-        .insert({
-          employer_id: employerId,
-          status_id: draftStatus.id,
-          reason_code: reasonCode,
-          start_date: startDate,
-          practical_instructor_name: practicalInstructorName.trim(),
-          safety_advisor_id: safetyAdvisorId,
+    const { data: updated, error: updateError } =
+      await admin
+        .from('training_session_generated_tests')
+        .update({
+          pdf_storage_path: storagePath,
+          updated_at: new Date().toISOString(),
         })
-        .select('id, training_number')
-        .single()
+        .eq('id', record.id)
+        .is('pdf_storage_path', null)
+        .select('id')
+        .maybeSingle()
 
-    if (trainingSessionError || !trainingSession) {
-      return NextResponse.json(
-        {
-          error:
-            trainingSessionError?.message ||
-            'Greška pri kreiranju procesa obuke.',
-        },
-        { status: 500 }
+    if (updateError || !updated) {
+      // Ne brisemo fajl automatski:
+      // drugi zahtev je mozda upravo upisao putanju.
+      throw new Error(
+        'PDF je postavljen, ali upis arhive nije potvrđen. Potrebna je provera.'
       )
     }
 
     return NextResponse.json({
       success: true,
-      trainingSessionId: trainingSession.id,
-      trainingNumber: trainingSession.training_number,
+      archived: true,
+      alreadyArchived: false,
+      recordId: record.id,
+      storagePath,
     })
-  } catch (error: unknown) {
-    const message =
-      error instanceof Error
-        ? error.message
-        : 'Nepoznata server greška.'
+  } catch (error) {
+    console.error(
+      'training-test-archive-pdf POST:',
+      error
+    )
 
     return NextResponse.json(
-      { error: message },
+      {
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Greška pri arhiviranju PDF-a.',
+      },
       { status: 500 }
     )
   }
